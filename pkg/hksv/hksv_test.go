@@ -227,6 +227,18 @@ func TestNewServer_DefaultPin(t *testing.T) {
 	if srv == nil {
 		t.Fatalf("NotNil:  srv")
 	}
+
+	data, err := srv.MarshalJSON()
+	if err != nil {
+		t.Fatalf("NoError: %v", err)
+	}
+	var v map[string]any
+	if err := json.Unmarshal(data, &v); err != nil {
+		t.Fatalf("NoError: %v", err)
+	}
+	if want, got := "195-50-224", v["setup_code"]; got != want {
+		t.Fatalf("Equal: got %#v, want %#v", got, want)
+	}
 }
 
 func TestNewServer_InvalidPin(t *testing.T) {
