@@ -1,0 +1,81 @@
+# Reproducible build of the hksv branch for linux/amd64.
+# Runs only when started by hand or when a maintainer of this fork pushes a
+# tag named hksv-*. It never runs for pull requests from other repositories.
+name: HKSV build
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'hksv-*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Test and build linux/amd64
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # Full history and tags: go build stamps the module version derived
+          # from the nearest tag, so a shallow clone gives a different binary.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          # Exact version, so the binary can be rebuilt bit for bit locally.
+          go-version: '1.26.12'
+          cache: false
+
+      - name: Test HomeKit packages
+        run: go test -count=1 -race ./pkg/core/... ./pkg/h264/... ./pkg/hap/... ./pkg/hksv/... ./pkg/homekit/... ./internal/homekit/... ./internal/streams/... ./internal/mjpeg/... ./pkg/onvif/...
+
+      - name: Build
+        env:
+          CGO_ENABLED: '0'
+          GOOS: linux
+          GOARCH: amd64
+        run: |
+          go build -ldflags="-s -w" -trimpath -o go2rtc_linux_amd64 .
+          sha256sum go2rtc_linux_amd64 | tee go2rtc_linux_amd64.sha256
+          go version -m go2rtc_linux_amd64 | head -3
+
+      - name: Upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: go2rtc_linux_amd64
+          path: |
+            go2rtc_linux_amd64
+            go2rtc_linux_amd64.sha256
+          if-no-files-found: error
+
+  release:
+    name: Draft release
+    if: startsWith(github.ref, 'refs/tags/hksv-')
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Download
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: go2rtc_linux_amd64
+
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" --draft --title "$TAG" --notes "go2rtc with HomeKit Secure Video, built from $TAG" go2rtc_linux_amd64 go2rtc_linux_amd64.sha256
