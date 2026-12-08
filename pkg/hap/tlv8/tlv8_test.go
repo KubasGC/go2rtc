@@ -309,3 +309,28 @@ func TestBigArray(t *testing.T) {
 		t.Fatalf("Equal: got %#v, want %#v", got, want)
 	}
 }
+
+func TestUnmarshalReaderLimit(t *testing.T) {
+	var v struct {
+		State byte `tlv8:"6"`
+	}
+
+	// A Content-Length above the limit is refused before any allocation.
+	if err := UnmarshalReader(strings.NewReader("\x06\x01\x01"), 1<<40, &v); err != errBodyTooLarge {
+		t.Fatalf("declared size: got %v, want %v", err, errBodyTooLarge)
+	}
+
+	// Without a Content-Length the body is read only up to the limit.
+	big := strings.Repeat("\x06\x01\x01", MaxReaderSize/3+1)
+	if err := UnmarshalReader(strings.NewReader(big), -1, &v); err != errBodyTooLarge {
+		t.Fatalf("streamed size: got %v, want %v", err, errBodyTooLarge)
+	}
+
+	// A normal body still decodes on both paths.
+	for _, n := range []int64{3, -1} {
+		v.State = 0
+		if err := UnmarshalReader(strings.NewReader("\x06\x01\x02"), n, &v); err != nil || v.State != 2 {
+			t.Fatalf("n=%d: state=%d err=%v", n, v.State, err)
+		}
+	}
+}

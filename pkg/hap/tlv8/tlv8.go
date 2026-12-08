@@ -184,15 +184,29 @@ func UnmarshalBase64(in any, out any) error {
 	return Unmarshal(data, out)
 }
 
+// MaxReaderSize bounds a TLV8 body read from the network. HAP pairing
+// messages are a few hundred bytes; /pair-setup and /pair-verify are reached
+// before any authentication, so the peer must not choose the allocation size.
+const MaxReaderSize = 64 << 10
+
+var errBodyTooLarge = errors.New("tlv8: body too large")
+
 func UnmarshalReader(r io.Reader, n int64, v any) error {
 	var data []byte
 	var err error
+
+	if n > MaxReaderSize {
+		return errBodyTooLarge
+	}
 
 	if n > 0 {
 		data = make([]byte, n)
 		_, err = io.ReadFull(r, data)
 	} else {
-		data, err = io.ReadAll(r)
+		data, err = io.ReadAll(io.LimitReader(r, MaxReaderSize+1))
+		if err == nil && len(data) > MaxReaderSize {
+			return errBodyTooLarge
+		}
 	}
 	if err != nil {
 		return err
