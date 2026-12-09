@@ -52,8 +52,18 @@ func (s *Sender) WithParentFromKeyframe(parent *Receiver) *Sender {
 
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	for _, packet := range g.packets {
-		s.Input(packet)
+
+	// Replay only a GOP that fits the sender's queue. Input drops what does
+	// not fit, and a keyframe followed by a gap decodes worse than waiting
+	// for the next keyframe (a non-RTP video sender queues only 64 packets).
+	s.mu.Lock()
+	free := cap(s.buf) - len(s.buf)
+	s.mu.Unlock()
+
+	if len(g.packets) <= free {
+		for _, packet := range g.packets {
+			s.Input(packet)
+		}
 	}
 	return s.WithParent(parent)
 }

@@ -112,3 +112,42 @@ func TestGOPEnabledWhileStreaming(t *testing.T) {
 	<-done
 	_ = late()
 }
+
+// A GOP longer than the new sender's queue is not replayed at all: Input would
+// keep the keyframe and drop the rest, which cannot be decoded.
+func TestGOPReplaySkippedWhenQueueTooSmall(t *testing.T) {
+	codec := &Codec{Name: CodecH264, PayloadType: PayloadTypeRAW} // 64-packet queue
+	r := NewReceiver(nil, codec)
+	r.KeepGOP(isK)
+
+	feed := func(n int, seq uint16) uint16 {
+		r.Input(pkt('K', uint32(seq), seq))
+		seq++
+		for i := 1; i < n; i++ {
+			r.Input(pkt('P', uint32(seq), seq))
+			seq++
+		}
+		return seq
+	}
+
+	join := func() []uint16 {
+		var got []uint16
+		s := NewSender(nil, codec)
+		s.Handler = func(p *Packet) { got = append(got, p.SequenceNumber) }
+		s.WithParentFromKeyframe(r)
+		s.Start()
+		s.Close()
+		s.Wait()
+		return got
+	}
+
+	feed(10, 0)
+	if got := join(); len(got) != 10 || got[0] != 0 {
+		t.Fatalf("short GOP: got %v", got)
+	}
+
+	feed(100, 100)
+	if got := join(); len(got) != 0 {
+		t.Fatalf("long GOP: replayed %d packets, want none", len(got))
+	}
+}
