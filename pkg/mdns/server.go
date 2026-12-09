@@ -1,6 +1,9 @@
 package mdns
 
-import "net"
+import (
+	"errors"
+	"net"
+)
 
 // ClassCacheFlush https://datatracker.ietf.org/doc/html/rfc6762#section-10.2
 const ClassCacheFlush = 0x8001
@@ -103,4 +106,41 @@ func appendEntry(msg *dnsMessage, entry *ServiceEntry, service string, ip net.IP
 		dnsRecord{name: ptrName, typ: dnsTypeSRV, class: ClassCacheFlush, ttl: 120, port: entry.Port, target: srvName},
 		dnsRecord{name: srvName, typ: dnsTypeA, class: ClassCacheFlush, ttl: 120, ip: ip},
 	)
+}
+
+// Announce multicasts the current PTR, SRV and TXT records of the entries
+// without a query (RFC 6762 8.3, 8.4), so that peers replace cached TXT data
+// right away, e.g. the HAP status flag after the last pairing is removed.
+// The TXT and SRV records carry the cache-flush bit. The A record is left
+// out on purpose: a socket may not send on the interface its address
+// belongs to, and a wrong address with cache-flush would evict a good one;
+// peers resolve it with a regular query.
+// RFC 6762 asks for at least two announcements, one second apart; that is
+// up to the caller.
+func (b *Browser) Announce(entries ...*ServiceEntry) error {
+	service := absoluteDNSName(b.Service)
+
+	msg := &dnsMessage{flags: dnsFlagQR | dnsFlagAA}
+	for _, entry := range entries {
+		name := entry.name()
+		ptrName := name + "." + service
+		msg.answers = append(msg.answers,
+			dnsRecord{name: service, typ: dnsTypePTR, class: dnsClassIN, ttl: 4500, ptr: ptrName},
+			dnsRecord{name: ptrName, typ: dnsTypeTXT, class: ClassCacheFlush, ttl: 4500, txt: entry.TXT()},
+			dnsRecord{name: ptrName, typ: dnsTypeSRV, class: ClassCacheFlush, ttl: 120, port: entry.Port, target: name + ".local."},
+		)
+	}
+
+	data, err := msg.pack()
+	if err != nil {
+		return err
+	}
+
+	var errs []error
+	for _, send := range b.Sends {
+		if _, err = send.WriteTo(data, MulticastAddr); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }

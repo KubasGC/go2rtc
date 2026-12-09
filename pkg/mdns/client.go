@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -23,17 +24,42 @@ type ServiceEntry struct {
 	IP   net.IP            `json:"ip,omitempty"`
 	Port uint16            `json:"port,omitempty"`
 	Info map[string]string `json:"info,omitempty"`
+
+	// mu guards Info once the entry is served: the responder reads it from
+	// its own goroutine while the owner may update it (SetInfo).
+	mu sync.RWMutex
 }
 
 func (e *ServiceEntry) String() string {
+	e.mu.RLock()
 	b, err := json.Marshal(e)
+	e.mu.RUnlock()
 	if err != nil {
 		return err.Error()
 	}
 	return string(b)
 }
 
+// SetInfo updates a TXT key of an entry that may already be served.
+func (e *ServiceEntry) SetInfo(key, value string) {
+	e.mu.Lock()
+	if e.Info == nil {
+		e.Info = map[string]string{}
+	}
+	e.Info[key] = value
+	e.mu.Unlock()
+}
+
+// GetInfo reads a TXT key of an entry that may already be served.
+func (e *ServiceEntry) GetInfo(key string) string {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.Info[key]
+}
+
 func (e *ServiceEntry) TXT() []string {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
 	var txt []string
 	for k, v := range e.Info {
 		txt = append(txt, k+"="+v)
