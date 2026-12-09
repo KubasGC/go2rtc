@@ -24,6 +24,8 @@ type Server interface {
 
 type ServerPair interface {
 	GetPair(id string) []byte
+	// IsAdmin reports whether id is a paired controller with the admin bit.
+	IsAdmin(id string) bool
 	AddPair(id string, public []byte, permissions byte)
 	DelPair(id string)
 }
@@ -39,7 +41,7 @@ func ServerHandler(server Server) HandlerFunc {
 	return handleRequest(func(conn net.Conn, req *http.Request) (*http.Response, error) {
 		switch req.URL.Path {
 		case hap.PathPairings:
-			return handlePairings(req, server)
+			return handlePairings(conn, req, server)
 
 		case hap.PathAccessories:
 			body := hap.JSONAccessories{Value: server.GetAccessories(conn)}
@@ -180,11 +182,24 @@ func handleRequest(handle func(conn net.Conn, req *http.Request) (*http.Response
 			if err = wr.Flush(); err != nil {
 				return err
 			}
+			if res.Close {
+				// e.g. the controller removed its own pairing
+				return io.EOF
+			}
 		}
 	}
 }
 
-func handlePairings(req *http.Request, srv ServerPair) (*http.Response, error) {
+// TLV8 error codes, HAP R1 Table 4-5.
+const (
+	tlvErrorUnknown        = 1
+	tlvErrorAuthentication = 2
+)
+
+// handlePairings serves Add, Remove and List Pairings (HAP R1 4.11-4.13).
+// Only an admin controller may call them; conn identifies the controller
+// through the Pair Verify session.
+func handlePairings(conn net.Conn, req *http.Request, srv ServerPair) (*http.Response, error) {
 	cmd := struct {
 		Method      byte   `tlv8:"0"`
 		Identifier  string `tlv8:"1"`
@@ -197,10 +212,23 @@ func handlePairings(req *http.Request, srv ServerPair) (*http.Response, error) {
 		return nil, err
 	}
 
+	var requester string
+	if c, ok := conn.(*hap.Conn); ok {
+		requester = c.ClientID
+	}
+
+	if !srv.IsAdmin(requester) {
+		return pairingsError(tlvErrorAuthentication)
+	}
+
 	switch cmd.Method {
-	case 3: // add
+	case hap.MethodAddPairing:
+		// An existing pairing may only change its permissions, not its key.
+		if public := srv.GetPair(cmd.Identifier); public != nil && !bytes.Equal(public, []byte(cmd.PublicKey)) {
+			return pairingsError(tlvErrorUnknown)
+		}
 		srv.AddPair(cmd.Identifier, []byte(cmd.PublicKey), cmd.Permissions)
-	case 4: // delete
+	case hap.MethodDeletePairing:
 		srv.DelPair(cmd.Identifier)
 	}
 
@@ -210,7 +238,29 @@ func handlePairings(req *http.Request, srv ServerPair) (*http.Response, error) {
 		State: hap.StateM2,
 	}
 
-	return makeResponse(hap.MimeTLV8, body)
+	res, err := makeResponse(hap.MimeTLV8, body)
+	if err != nil {
+		return nil, err
+	}
+
+	// HAP: if the controller removed its own pairing (or the last admin was
+	// removed, which removes every pairing), the session must end right
+	// after this response.
+	if cmd.Method == hap.MethodDeletePairing && srv.GetPair(requester) == nil {
+		res.Close = true
+	}
+
+	return res, nil
+}
+
+func pairingsError(code byte) (*http.Response, error) {
+	return makeResponse(hap.MimeTLV8, struct {
+		State byte `tlv8:"6"`
+		Error byte `tlv8:"7"`
+	}{
+		State: hap.StateM2,
+		Error: code,
+	})
 }
 
 func makeResponse(mime string, v any) (*http.Response, error) {

@@ -25,7 +25,10 @@ type Conn struct {
 	encryptCnt uint64
 	decryptCnt uint64
 
-	//ClientID  string
+	// ClientID is the pairing identifier of the controller that opened this
+	// session through Pair Verify. Set by the accessory server; empty on the
+	// client side.
+	ClientID  string
 	SharedKey []byte
 
 	recv int

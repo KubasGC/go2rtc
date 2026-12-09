@@ -151,6 +151,7 @@ func Init() {
 			LiveStream:              &go2rtcLiveStreamHandler{},
 			Logger:                  log,
 			Port:                    uint16(api.Port),
+			Announce:                announceEntry,
 		})
 		if err != nil {
 			log.Error().Err(err).Str("stream", id).Msg("[homekit] create server failed")
@@ -214,8 +215,42 @@ func Init() {
 	api.HandleFuncNoAuth(hap.PathPairVerify, hapHandler)
 
 	go func() {
-		if err := mdns.Serve(mdns.ServiceHAP, entries); err != nil {
+		b := &mdns.Browser{Service: mdns.ServiceHAP}
+		if err := b.ListenMulticastUDP(); err != nil {
 			log.Error().Err(err).Caller().Send()
+			return
+		}
+		mdnsMu.Lock()
+		mdnsServer = b
+		mdnsMu.Unlock()
+		if err := b.Serve(entries); err != nil {
+			log.Error().Err(err).Caller().Send()
+		}
+	}()
+}
+
+var mdnsServer *mdns.Browser
+var mdnsMu sync.Mutex
+
+// announceEntry re-advertises an entry whose TXT record changed (e.g. the
+// pairing status after the last admin was removed), twice one second apart
+// as RFC 6762 8.3 asks. Before the responder is up there is nothing to do:
+// it answers queries with the current TXT anyway.
+func announceEntry(entry *mdns.ServiceEntry) {
+	mdnsMu.Lock()
+	b := mdnsServer
+	mdnsMu.Unlock()
+	if b == nil {
+		return
+	}
+	go func() {
+		for i := 0; i < 2; i++ {
+			if i > 0 {
+				time.Sleep(time.Second)
+			}
+			if err := b.Announce(entry); err != nil {
+				log.Debug().Err(err).Msg("[homekit] mdns announce")
+			}
 		}
 	}()
 }

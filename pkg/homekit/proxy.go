@@ -60,11 +60,14 @@ func (p *Proxy) handleCon(srv ServerProxy) error {
 		switch {
 		case req.Method == "POST" && req.URL.Path == hap.PathPairings:
 			var res *http.Response
-			if res, err = handlePairings(req, srv); err != nil {
+			if res, err = handlePairings(p.con, req, srv); err != nil {
 				return err
 			}
 			if err = res.Write(p.con); err != nil {
 				return err
+			}
+			if res.Close {
+				return io.EOF
 			}
 			continue
 		case req.Method == "PUT" && req.URL.Path == hap.PathCharacteristics && hdsCharIID != 0:

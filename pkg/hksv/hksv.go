@@ -144,6 +144,11 @@ type Config struct {
 	// Network
 	Port     uint16   // HAP HTTP port
 	HDSPorts []uint16 // optional pool of listener ports; empty uses an OS-assigned port
+
+	// Announce, if set, re-advertises the mDNS entry after its TXT record
+	// changed (pairing status), so controllers see it without waiting for
+	// their cache to expire. Called without locks held.
+	Announce func(entry *mdns.ServiceEntry)
 }
 
 // Server is a complete HKSV camera server.
@@ -168,6 +173,7 @@ type Server struct {
 	snapshotAt      time.Time
 
 	proxyURL string // transparent proxy URL
+	announce func(entry *mdns.ServiceEntry)
 
 	// Injected dependencies
 	streams    StreamProvider
@@ -219,6 +225,7 @@ func NewServer(cfg Config) (*Server, error) {
 		liveStream:      cfg.LiveStream,
 		motionMode:      cfg.MotionMode,
 		motionThreshold: cfg.MotionThreshold,
+		announce:        cfg.Announce,
 	}
 
 	srv.hap = &hap.Server{
@@ -377,11 +384,13 @@ func (s *Server) MarshalJSON() ([]byte, error) {
 		Conns      []any  `json:"connections,omitempty"`
 	}{
 		Name:       s.mdns.Name,
-		DeviceID:   s.mdns.Info[hap.TXTDeviceID],
-		CategoryID: s.mdns.Info[hap.TXTCategory],
-		Paired:     len(s.pairings),
-		Conns:      s.conns,
+		DeviceID:   s.mdns.GetInfo(hap.TXTDeviceID),
+		CategoryID: s.mdns.GetInfo(hap.TXTCategory),
 	}
+	s.mu.Lock()
+	v.Paired = len(s.pairings)
+	v.Conns = slices.Clone(s.conns)
+	s.mu.Unlock()
 	if v.Paired == 0 {
 		v.SetupCode = s.hap.Pin
 		v.SetupID = s.setupID
@@ -437,6 +446,7 @@ func (s *Server) Handle(w http.ResponseWriter, r *http.Request) {
 			s.log.Error().Err(err).Caller().Send()
 			return
 		}
+		controller.ClientID = id
 
 		s.AddConn(controller)
 		defer s.DelConn(controller)
@@ -510,11 +520,13 @@ func connLabel(v any) string {
 	return fmt.Sprintf("%T", v)
 }
 
+// UpdateStatus sets the mDNS status flag from the pairing list.
+// Requires s.mu held, except during NewServer.
 func (s *Server) UpdateStatus() {
 	if len(s.pairings) == 0 {
-		s.mdns.Info[hap.TXTStatusFlags] = hap.StatusNotPaired
+		s.mdns.SetInfo(hap.TXTStatusFlags, hap.StatusNotPaired)
 	} else {
-		s.mdns.Info[hap.TXTStatusFlags] = hap.StatusPaired
+		s.mdns.SetInfo(hap.TXTStatusFlags, hap.StatusPaired)
 	}
 }
 
@@ -526,6 +538,26 @@ func (s *Server) pairIndex(id string) int {
 		}
 	}
 	return -1
+}
+
+// pairingIsAdmin reports the admin bit of a stored pairing. Every pairing
+// this code writes has a permissions field; an entry without a readable one
+// is treated as admin, so that it never triggers removing all pairings.
+func pairingIsAdmin(pairing string) bool {
+	q, err := url.ParseQuery(pairing)
+	if err != nil {
+		return true
+	}
+	perm, err := strconv.ParseUint(q.Get("permissions"), 10, 8)
+	if err != nil {
+		return true
+	}
+	return perm&hap.PermissionAdmin != 0
+}
+
+func pairingID(pairing string) string {
+	q, _ := url.ParseQuery(pairing)
+	return q.Get("client_id")
 }
 
 func (s *Server) GetPair(id string) []byte {
@@ -540,30 +572,114 @@ func (s *Server) GetPair(id string) []byte {
 	return nil
 }
 
-func (s *Server) AddPair(id string, public []byte, permissions byte) {
-	s.log.Debug().Str("stream", s.stream).Msg("[hksv] added pairing")
+// IsAdmin reports whether id is a paired controller with the admin bit.
+func (s *Server) IsAdmin(id string) bool {
+	if id == "" {
+		return false
+	}
 
 	s.mu.Lock()
-	if s.pairIndex(id) < 0 {
-		s.pairings = append(s.pairings, fmt.Sprintf(
-			"client_id=%s&client_public=%x&permissions=%d", id, public, permissions,
-		))
-		s.UpdateStatus()
-		s.savePairings()
-	}
-	s.mu.Unlock()
+	defer s.mu.Unlock()
+
+	i := s.pairIndex(id)
+	return i >= 0 && pairingIsAdmin(s.pairings[i])
 }
 
+func pairingEntry(id string, public []byte, permissions byte) string {
+	return fmt.Sprintf("client_id=%s&client_public=%x&permissions=%d", id, public, permissions)
+}
+
+// AddPair stores a new pairing, or updates the permissions of an existing
+// one (HAP R1 4.11.2). The caller checks that the public key matches.
+func (s *Server) AddPair(id string, public []byte, permissions byte) {
+	s.log.Debug().Str("stream", s.stream).Uint8("perm", permissions).Msg("[hksv] add pairing")
+
+	s.mu.Lock()
+	wasPaired := len(s.pairings) > 0
+	if i := s.pairIndex(id); i < 0 {
+		s.pairings = append(s.pairings, pairingEntry(id, public, permissions))
+	} else if entry := pairingEntry(id, public, permissions); s.pairings[i] != entry {
+		s.pairings[i] = entry
+	} else {
+		s.mu.Unlock()
+		return
+	}
+	s.UpdateStatus()
+	s.savePairings()
+	s.mu.Unlock()
+
+	if !wasPaired {
+		s.announceStatus()
+	}
+}
+
+// pairingTeardownDelay leaves time for the Remove Pairing response to reach
+// the requesting controller before its sessions are closed. HAP allows up to
+// 5 seconds.
+var pairingTeardownDelay = time.Second
+
+// DelPair removes a pairing. If no admin pairing is left, it removes all
+// pairings and the accessory becomes discoverable for Pair Setup again
+// (HAP R1 4.12). Sessions of removed controllers are closed.
 func (s *Server) DelPair(id string) {
 	s.log.Debug().Str("stream", s.stream).Msgf("[hksv] del pair id=%s", id)
 
 	s.mu.Lock()
-	if i := s.pairIndex(id); i >= 0 {
-		s.pairings = append(s.pairings[:i], s.pairings[i+1:]...)
-		s.UpdateStatus()
-		s.savePairings()
+	i := s.pairIndex(id)
+	if i < 0 {
+		s.mu.Unlock()
+		return
+	}
+
+	removed := map[string]bool{id: true}
+	s.pairings = slices.Delete(s.pairings, i, i+1)
+
+	if !slices.ContainsFunc(s.pairings, pairingIsAdmin) {
+		for _, pairing := range s.pairings {
+			removed[pairingID(pairing)] = true
+		}
+		s.pairings = nil
+	}
+	left := len(s.pairings)
+
+	s.UpdateStatus()
+	s.savePairings()
+
+	var conns []*hap.Conn
+	for _, v := range s.conns {
+		if c, ok := v.(*hap.Conn); ok && removed[c.ClientID] {
+			conns = append(conns, c)
+		}
+	}
+	session := s.hksvSession
+	if session != nil && !removed[session.hapConn.ClientID] {
+		session = nil
 	}
 	s.mu.Unlock()
+
+	if left == 0 {
+		s.log.Info().Str("stream", s.stream).Int("removed", len(removed)).
+			Msg("[hksv] last admin pairing removed, accessory is unpaired")
+		s.announceStatus()
+	}
+
+	if len(conns) > 0 || session != nil {
+		time.AfterFunc(pairingTeardownDelay, func() {
+			if session != nil {
+				session.Close()
+			}
+			for _, c := range conns {
+				_ = c.Close()
+			}
+		})
+	}
+}
+
+// announceStatus re-advertises the mDNS entry after the status flag changed.
+func (s *Server) announceStatus() {
+	if s.announce != nil {
+		s.announce(s.mdns)
+	}
 }
 
 func (s *Server) savePairings() {
