@@ -125,6 +125,14 @@ type Config struct {
 	UserAgent       string  // for mDNS TXTModel field
 	Version         string  // for accessory firmware version
 
+	// Accessory Information shown by Home. Empty keeps the defaults
+	// (DefaultManufacturer, DefaultModel, DefaultSerialNumber, Version).
+	// Values are checked against HAP; see resolveAccessoryInfo.
+	Manufacturer string
+	Model        string
+	SerialNumber string
+	Firmware     string // normalized to x[.y[.z]]
+
 	// Persisted controller-set toggles, loaded from prior state. nil means
 	// "no controller has written this yet" - use the HAP-spec default
 	// rather than false, since e.g. HomeKitCameraActive defaults to true.
@@ -237,6 +245,11 @@ func NewServer(cfg Config) (*Server, error) {
 
 	categoryID := CalcCategoryID(cfg.CategoryID)
 
+	var info AccessoryInfo
+	if cfg.ProxyURL == "" { // a proxied accessory reports its own
+		info = resolveAccessoryInfo(cfg, srv.log)
+	}
+
 	srv.mdns = &mdns.ServiceEntry{
 		Name: name,
 		Port: cfg.Port,
@@ -296,9 +309,9 @@ func NewServer(cfg Config) (*Server, error) {
 		}
 
 		if cfg.CategoryID == "doorbell" {
-			srv.accessory = camera.NewHKSVDoorbellAccessory("AlexxIT", "go2rtc", name, "-", cfg.Version, state, recordingAttrs(cfg.RecordingResolution)...)
+			srv.accessory = camera.NewHKSVDoorbellAccessory(info.Manufacturer, info.Model, name, info.SerialNumber, info.Firmware, state, recordingAttrs(cfg.RecordingResolution)...)
 		} else {
-			srv.accessory = camera.NewHKSVAccessory("AlexxIT", "go2rtc", name, "-", cfg.Version, state, recordingAttrs(cfg.RecordingResolution)...)
+			srv.accessory = camera.NewHKSVAccessory(info.Manufacturer, info.Model, name, info.SerialNumber, info.Firmware, state, recordingAttrs(cfg.RecordingResolution)...)
 		}
 		if srv.recordingActive {
 			srv.accessory.GetService("204").GetCharacter("B0").Value = 1
@@ -314,7 +327,7 @@ func NewServer(cfg Config) (*Server, error) {
 			}
 		}
 	} else {
-		srv.accessory = camera.NewAccessory("AlexxIT", "go2rtc", name, "-", cfg.Version)
+		srv.accessory = camera.NewAccessory(info.Manufacturer, info.Model, name, info.SerialNumber, info.Firmware)
 	}
 
 	// Remove Speaker service unless explicitly enabled (default: disabled)

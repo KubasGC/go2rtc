@@ -82,6 +82,21 @@ homekit:
     speaker: true           # enable two-way audio if the camera has a speaker
 ```
 
+**Accessory information**
+
+Apple Home shows the manufacturer, model, serial number and firmware of the accessory. By default these are `AlexxIT`, `go2rtc`, `-` and the go2rtc version. You can set your own values, including with `${ENV}`:
+
+```yaml
+homekit:
+  dahua1:
+    manufacturer: Dahua
+    model: IPC-HDW2431T-AS-S2
+    serial_number: 7J0ABC1234567      # 2 to 64 characters
+    firmware: 2.800.0000000.25.R      # reported as 2.800.0
+```
+
+HAP allows up to 64 bytes for each text value. Firmware must use the form `x[.y[.z]]`, so go2rtc reduces it to the first such number and logs a warning. A value that cannot be fixed is ignored with a warning. With `onvif_device_info: true` and an `onvif_url` (or an `onvif://` source), go2rtc reads the missing fields from ONVIF GetDeviceInformation in the background on start and saves them to the config. They are used from the next restart on, and values you set in the config always take precedence. Changing these values changes the configuration number, so a paired hub reads the accessory again. The pairing is not affected, because the accessory identity comes from `device_id` and `device_private`.
+
 ### HomeKit Secure Video
 
 Use HKSV to record motion clips in Apple Home. You need a home hub, an iCloud+ plan with camera recording, and a stream with H264 video.

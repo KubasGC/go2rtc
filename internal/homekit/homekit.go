@@ -62,6 +62,15 @@ func Init() {
 			RecordingResolution string   `yaml:"recording_resolution"`
 			Speaker             *bool    `yaml:"speaker"`
 
+			// Accessory Information shown by Home. Empty keeps the go2rtc
+			// defaults. OnvifDeviceInfo fills the empty ones once from ONVIF
+			// GetDeviceInformation (onvif_url) and saves them here.
+			Manufacturer    string `yaml:"manufacturer"`
+			Model           string `yaml:"model"`
+			SerialNumber    string `yaml:"serial_number"`
+			Firmware        string `yaml:"firmware"`
+			OnvifDeviceInfo bool   `yaml:"onvif_device_info"`
+
 			// Persisted controller-set toggles. These are written back by
 			// SaveCharacteristic whenever Home flips one of these switches,
 			// and read here on the next startup so a config change (which
@@ -145,6 +154,10 @@ func Init() {
 			PeriodicSnapshotsActive: conf.PeriodicSnapshotsActive,
 			UserAgent:               app.UserAgent,
 			Version:                 app.Version,
+			Manufacturer:            conf.Manufacturer,
+			Model:                   conf.Model,
+			SerialNumber:            conf.SerialNumber,
+			Firmware:                conf.Firmware,
 			Streams:                 &go2rtcStreamProvider{},
 			Store:                   &go2rtcPairingStore{},
 			Snapshots:               &go2rtcSnapshotProvider{},
@@ -156,6 +169,22 @@ func Init() {
 		if err != nil {
 			log.Error().Err(err).Str("stream", id).Msg("[homekit] create server failed")
 			continue
+		}
+
+		if conf.OnvifDeviceInfo && proxyURL == "" {
+			current := deviceInfo{
+				Manufacturer: conf.Manufacturer, Model: conf.Model,
+				SerialNumber: conf.SerialNumber, Firmware: conf.Firmware,
+			}
+			onvifURL := conf.OnvifURL
+			if onvifURL == "" {
+				onvifURL = findOnvifURL(stream.Sources())
+			}
+			if onvifURL == "" {
+				log.Warn().Str("stream", id).Msg("[homekit] onvif_device_info: no onvif_url")
+			} else if current.missing() {
+				go detectDeviceInfo(id, onvifURL, current, onvifDeviceInfo, saveDeviceInfo, log)
+			}
 		}
 
 		// Start ONVIF motion watcher if configured.
